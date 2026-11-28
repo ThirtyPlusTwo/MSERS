@@ -1,4 +1,4 @@
-string _ScriptVersion = "0.0.6";
+string _ScriptVersion = "0.0.7";
 bool _IsRegistered = false;
 
 float _delta = 0f;
@@ -554,6 +554,19 @@ int[] DetermineAxisIndices(float axisCoordinate, float[] axisCoordinates) {
     return new int[] {0, 0};
 }
 
+float GoToValue(float originalValue, float desiredValue, float delta)
+{
+    if (originalValue > desiredValue)
+    {
+        return (originalValue - delta <= desiredValue) ? desiredValue : originalValue - delta;
+    }
+    else if (originalValue < desiredValue)
+    {
+        return (originalValue + delta >= desiredValue) ? desiredValue : originalValue + delta;
+    }
+    return desiredValue;
+}
+
 private struct ErrorMessage {
 	public int ErrorCount {get;set;}
 	public string Message {get;set;}
@@ -721,6 +734,52 @@ private class CarClass {
 		PitSpeed = pitSpeed;
 		MinPitTime = minPitTime;
 		MaxPitTime = maxPitTime;
+	}
+}
+
+class Tire {
+	public TireClass CurrentTire;
+
+	public float WearPercentage {get;set;}
+	public float TireWetness {get;set;}
+
+	private float WearFactor {get;set;}
+	public float CurrentWetnessFactor {get;set;}
+	private float WetnessEffectFactor {get;set;}
+
+	public Tire(TireClass currentTire) {
+		CurrentTire = currentTire;
+
+		// New tires are always fresh
+		WearPercentage = 1f;
+		TireWetness = 0f;
+
+		WearFactor = 1f / ((float)CurrentTire.Lifetime / 1000f); // 1 / (ms / 1000) = 1/s
+		WetnessEffectFactor = 100f / ((float)CurrentTire.WetnessTime / 1000f);
+		CurrentWetnessFactor = 1f;
+	}
+
+	public void Update(float carSpeed, float trackWetness, List<IMyMotorSuspension> wheels, float delta, CarClass currentClass) {
+		if (carSpeed < 1f) { return; }
+
+		float speedFactor = (float)MathHelper.Clamp(carSpeed, 0, currentClass.BaseMaxSpeed) / currentClass.BaseMaxSpeed;
+		float wearRate = WearFactor * speedFactor * delta;
+
+		WearPercentage -= wearRate;
+		WearPercentage = (float)MathHelper.Clamp(WearPercentage, 0f, 1f);
+
+		float wetnessRate = WetnessEffectFactor * speedFactor * delta;
+		TireWetness = GoToValue(TireWetness, trackWetness, wetnessRate);
+		float wetnessFactor = ((CurrentTire.WetnessEffect - 1)/(CurrentTire-MaxWetness - 100))*(TireWetness - CurrentTire.MaxWetness) + 1;
+		CurrentWetnessFactor = (TireWetness <= CurrentTire.MaxWetness) ? 1f : wetnessFactor;
+
+		// (min - max)*(x - 1)^4 + max
+		float currentFriction = (CurrentTire.EndFriction - CurrentTire.StartFriction)*((float)Math.Pow((double)(WearPercentage - 1f), 4.0)) + CurrentTire.StartFriction;
+		currentFriction *= CurrentWetnessFactor;
+
+		foreach(IMyMotorSuspension wheel in wheels) {
+			wheel.Friction = currentFriction;
+		}
 	}
 }
 
