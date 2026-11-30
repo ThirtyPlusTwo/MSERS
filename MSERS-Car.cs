@@ -1,9 +1,7 @@
-string _ScriptVersion = "0.0.7";
+string _ScriptVersion = "0.0.8";
 bool _IsRegistered = false;
 
 float _delta = 0f;
-DateTime _currentTimeStamp;
-DateTime _lastTimeStamp;
 float _connectionTimeout = 0f;
 float _ConnectionTimeoutLength = 2f; // Time in seconds before script checks for address registration
 
@@ -15,9 +13,15 @@ IMyShipController _MainController;
 
 List<IMyGyro> _Gyros = new List<IMyGyro>();
 bool _DoGyroActions = false;
+float _GyroAlti = 0f;
 float _GyroRPM = 0f;
 float _StabGyroPower = 0f;
+float _FlipActivationAngle = 0f;
 int _StabGyroReenableDelay = 0;
+bool _needsGyroUpdate = false;
+bool _gyroFlipOverrideSet = false;
+bool _gyroStabOverrideSet = false;
+int _GyroCycleTime = 0;
 
 List<IMyThrust> _Thrusters = new List<IMyThrust>();
 Suspensions _Suspensions;
@@ -25,6 +29,7 @@ TrackedRacer _Racer;
 
 CarClass _CurrentClass;
 Dictionary<string, TireClass> _TireClasses = new Dictionary<string, TireClass>();
+Tire _CurrentTire;
 
 IMyBroadcastListener _broadcastListener;
 IMyUnicastListener _unisource;
@@ -32,6 +37,23 @@ long _controlAddress = -1;
 
 float[] _FrontSteeringPoints;
 float[] _RearSteeringPoints;
+
+int _altiIndex = 0;
+double[] _altiArray = new double[21];
+bool _altiCalculated = false;
+double _currentAlti = 0;
+
+Fuel _Fuel;
+float _desiredFuel = 1f;
+bool _IsRefueling = false;
+
+ERS _ERS;
+
+bool _IsPitting = false;
+
+float _zDirection = 0f;
+float _xDirection = 0f;
+float _carSpeed = 0f;
 
 public Program() {
 	Me.GetSurface(0).ContentType = ContentType.TEXT_AND_IMAGE;
@@ -48,12 +70,15 @@ public Program() {
 	try {
 		SetupControlSeat();
 		SetupSuspensions();
+		SetupSuspensionSettings();
 		SetupThrusters();
 		SetupNamingSettings();
 		SetupSteeringSettings();
 
 		SetupGyroSettings();
 		SetupGyros();
+
+		LoadState();
 
 		SetupCommunicationsListeners();
 	} catch (Exception e) {
@@ -67,24 +92,240 @@ public Program() {
 public void Main(string argument) {
 	if (HandleErrors(_SetupErrors)) { return; }
 
-	_currentTimeStamp = DateTime.Now;
-	_delta = (float)(_currentTimeStamp - _lastTimeStamp).TotalSeconds;
-	_lastTimeStamp = _currentTimeStamp;
+	UpdateConstants();
 
 	HandleArgument(argument);
 	UpdateCommunication();
+	LoadState(); // very much todo
+	UpdateWheels();
+	UpdateFuel();
+	UpdateERS(); // need to work on propulsion override
+
+	AutoCalculateAltiValues();
 	UpdateSteering();
 	UpdateGyros();
+	UpdateThrusters();
 
 	HandleEchoStates();
 }
 
+void SetupSuspensionSettings() {
+	string curSec = "STRENGTH";
+
+	float frontStrength = _SetupIni.Get(curSec, "FrontStrength").ToSingle();
+	float rearStrength = _SetupIni.Get(curSec, "RearStrength").ToSingle();
+
+	_Suspensions.FL.Strength = frontStrength;
+	_Suspensions.FR.Strength = frontStrength;
+	_Suspensions.RL.Strength = rearStrength;
+	_Suspensions.RR.Strength = rearStrength;
+}
+
+void UpdateConstants() {
+	_delta = (float)Runtime.TimeSinceLastRun.TotalSeconds;
+	_zDirection = _MainController.MoveIndicator.Z;
+	_xDirection = _MainController.MoveIndicator.X;
+	_MainController.TryGetPlanetElevation(MyPlanetElevation.Surface, out _currentAlti);
+	_carSpeed = (float)_MainController.GetShipSpeed();
+}
+
+void UpdateWheels() {
+	if (_CurrentClass == null) { return; }
+
+	float baseSpeedLimit = (_IsPitting) ? _CurrentClass.PitSpeed : _CurrentClass.BaseMaxSpeed;
+	baseSpeedLimit *= 3.6f; // converting from m/s to kph
+
+	foreach (IMyMotorSuspension w in _Suspensions.Wheels) {
+		w.Power = _CurrentClass.BasePower;
+		w.SetValueFloat("Speed Limit", baseSpeedLimit);
+	}
+
+	//_CurrentTire.Update(_carSpeed, 0f, _Suspensions.Wheels, _delta, _CurrentClass);
+}
+
+void UpdateFuel() {
+	if (_CurrentClass == null) { return; }
+	if (!_CurrentClass.IsFuelEnabled) { return; }
+	if (_Fuel == null) {
+		_Fuel = new Fuel(_CurrentClass, 1f);
+	}
+
+	if (_carSpeed > 1f) {
+		_IsRefueling = false;
+
+		bool throttle = _zDirection < 0;
+		_Fuel.Drain(_carSpeed, _delta, throttle, _CurrentClass);
+	} else if (_IsPitting && _IsRefueling) {
+		_IsRefueling = _Fuel.FuelPercentage != _desiredFuel;
+		_Fuel.Fill(_delta, _desiredFuel);
+	}
+
+	float currentSpeedLimit = 0f;
+	foreach (IMyMotorSuspension w in _Suspensions.Wheels) {
+		if (!_IsPitting) {
+			currentSpeedLimit = w.GetValueFloat("Speed Limit");
+			w.SetValueFloat("Speed Limit", (_Fuel.GetIncrease(_CurrentClass.FuelSpeedIncrease) * 3.6f) + currentSpeedLimit);
+		}
+
+		w.Power += _Fuel.GetIncrease(_CurrentClass.FuelPowerIncrease);
+		w.Propulsion = _Fuel.FuelPercentage > 0f;
+	}
+}
+
+void UpdateERS() {
+	if (_CurrentClass == null) { return; }
+	if (!_CurrentClass.IsERSEnabled) { return; }
+	if (_ERS == null) {
+		_ERS = new ERS(_CurrentClass, 1f);
+	}
+
+	bool throttle = _zDirection < 0;
+
+	if (_carSpeed >= 1f) {
+		if (!_ERS.IsERSActive || (_ERS.IsERSActive && !throttle)) {
+			_ERS.Fill(_delta, _IsPitting);
+		} else {
+			_ERS.Drain(_delta);
+		}
+	}
+
+	if (_ERS.ERSPercentage <= 0 || _IsPitting) {
+		_ERS.IsERSActive = false;
+	}
+
+	float currentSpeedLimit = 0f;
+	foreach (IMyMotorSuspension w in _Suspensions.Wheels) {
+		w.Power += (_ERS.IsERSActive) ? _CurrentClass.ERSPowerIncrease : 0f;
+
+		currentSpeedLimit = w.GetValueFloat("Speed Limit");
+		w.SetValueFloat("Speed Limit", (_ERS.IsERSActive) ? currentSpeedLimit + (_CurrentClass.ERSSpeedIncrease * 3.6f) : currentSpeedLimit + 0f);
+
+		// need propulsion override too
+	}
+}
+
+void UpdateThrusters() {
+	if (_CurrentClass == null) { return; }
+	if (!_CurrentClass.IsDownforceEnabled) { return; }
+	if (_Thrusters.Count <= 0) { return; }
+
+	float thrustPer = (float)_MainController.CalculateShipMass().TotalMass * 9.81f * _CurrentClass.DownforceFactor / _Thrusters.Count;
+
+	bool thrusterSpeedCheck = _carSpeed > _CurrentClass.MinDownforceSpeed;
+	foreach (IMyThrust t in _Thrusters) {
+		t.ThrustOverride = (thrusterSpeedCheck) ? thrustPer : 0f;
+	}
+}
+
+void AutoCalculateAltiValues() {
+	if (_altiCalculated) { return; }
+
+	if (_altiIndex >= 20 && !_altiCalculated) {
+		Array.Sort(_altiArray);
+		float altiMedian = (float)_altiArray[10];
+		_altiArray = new double[0];
+
+		_GyroAlti = altiMedian + 0.3f;
+		_altiCalculated = true;
+		return;
+	}
+
+	if ((int)_zDirection >= 0 || _xDirection != 0) { return; }
+
+	_altiArray[_altiIndex] = _currentAlti;
+	_altiIndex++;
+	_altiCalculated = false;
+}
+
+void LoadState() {
+	if (_CurrentClass == null) { return; }
+	if (_CurrentTire != null) { return; }
+}
+
 void UpdateGyros() {
+	if (!_DoGyroActions && _needsGyroUpdate) {
+		SetRelativeGyroOverrideValues(_MainController, _Gyros, 0f, 0f, 0f);
+		foreach (IMyGyro g in _Gyros) { g.GyroOverride = false; }
+		_needsGyroUpdate = false;
+		return;
+	}
 	if (!_DoGyroActions) { return; }
+
+	float rotationIndicatorAdded = (float)Math.Abs(Vector2.Dot(_MainController.RotationIndicator, new Vector2(1f, 1f)));
+	if (rotationIndicatorAdded > 0.05f) {
+		foreach (IMyGyro g in _Gyros) { 
+			g.GyroOverride = false;
+			if (g.GyroPower < 1f) { g.GyroPower = 1f; }
+		}
+		_gyroFlipOverrideSet = false;
+		_gyroStabOverrideSet = false;
+		return;
+	}
+
+	float flipActivationAngle = (float)Math.Cos(Math.PI - MathHelper.ToRadians(_FlipActivationAngle));
+	float gravityDotUp = (float)Vector3D.Dot(
+		Vector3D.Normalize(_MainController.GetNaturalGravity()),
+		Vector3D.Normalize(_MainController.WorldMatrix.Up)
+	);
+	if (gravityDotUp > flipActivationAngle) {
+		if (_gyroFlipOverrideSet && _Gyros[0].GyroOverride) { return; }
+
+		float pitch = 0f;
+		float yaw = 0f;
+		float roll = _GyroRPM * 0.1047198f;
+
+		SetRelativeGyroOverrideValues(_MainController, _Gyros, pitch, yaw, roll);
+
+		_gyroFlipOverrideSet = true;
+		_gyroStabOverrideSet = false;
+		return;
+	}
+	_needsGyroUpdate = true;
+
+	if (!_gyroStabOverrideSet) {
+		SetRelativeGyroOverrideValues(_MainController, _Gyros, 0f, 0f, 0f, _StabGyroPower);
+		_gyroStabOverrideSet = true;
+		foreach (IMyGyro g in _Gyros) { g.GyroOverride = false; }
+		return;
+	}
+
+	_GyroCycleTime -= (int)(_delta * 1000); // converting from s to ms
+	if (Math.Abs(_xDirection) > 0) {
+		_GyroCycleTime = _StabGyroReenableDelay;
+	}
+	_GyroCycleTime = (int)MathHelper.Clamp(_GyroCycleTime, 0, _StabGyroReenableDelay);
+
+	bool stabGyroCheckState = (_currentAlti < _GyroAlti && _carSpeed > 10f && _GyroCycleTime <= 0);
+
+	if (!_altiCalculated) { return; }
+	foreach (IMyGyro g in _Gyros) {
+		g.GyroOverride = stabGyroCheckState;
+
+		if (!stabGyroCheckState && g.GyroPower < 1f) { g.GyroPower = 1f; }
+		if (stabGyroCheckState && g.GyroPower > _StabGyroPower) { g.GyroPower = _StabGyroPower; }
+	}
 }
 
 void HandleArgument(string argument) {
 	argument = argument.Trim().ToUpper();
+	if (argument == "LMT") {
+		_IsPitting = !_IsPitting;
+		return;
+	}
+	if (argument == "LMT_ON") {
+		_IsPitting = true;
+		return;
+	}
+	if (argument == "LMT_OFF") {
+		_IsPitting = false;
+		return;
+	}
+	if (_TireClasses.ContainsKey(argument)) {
+		if (!_IsPitting) { return; }
+		if (_carSpeed > 1f) { return; }
+		_CurrentTire = new Tire(_TireClasses[argument]);
+		return;
+	}
 }
 
 void SetupCommunicationsListeners() {
@@ -114,8 +355,6 @@ void UpdateSteering() {
 		_Suspensions.RL.Steering = false;
 		_Suspensions.RR.Steering = false;
 	}
-	
-	float carSpeed = (float)_MainController.GetShipSpeed();
 
 	float a = -( (1 - _CurrentClass.SteeringFrictionAdjustmentFactor) / (float)Math.Pow((double)(_CurrentClass.SteeringFrictionStart - 40f), 4f) );
 	float x = _Suspensions.FL.Friction - _CurrentClass.SteeringFrictionStart;
@@ -130,7 +369,7 @@ void UpdateSteering() {
 			_Suspensions.FR.Steering = true;
 		}
 
-		float frontAngle = MathHelper.ToRadians(RangedInterpolation2D(carSpeed, _FrontSteeringPoints));
+		float frontAngle = MathHelper.ToRadians(RangedInterpolation2D(_carSpeed, _FrontSteeringPoints));
 		frontAngle = (float)MathHelper.Clamp(frontAngle * frictionFactor, 0f, MathHelper.ToRadians(_CurrentClass.MaxSteeringAngle));
 
 		_Suspensions.FL.MaxSteerAngle = frontAngle;
@@ -142,7 +381,7 @@ void UpdateSteering() {
 			_Suspensions.RR.Steering = true;
 		}
 
-		float rearAngle = MathHelper.ToRadians(RangedInterpolation2D(carSpeed, _RearSteeringPoints));
+		float rearAngle = MathHelper.ToRadians(RangedInterpolation2D(_carSpeed, _RearSteeringPoints));
 		rearAngle = (float)MathHelper.Clamp(rearAngle * frictionFactor, 0f, MathHelper.ToRadians(_CurrentClass.MaxSteeringAngle));
 
 		_Suspensions.RL.MaxSteerAngle = rearAngle;
@@ -151,20 +390,53 @@ void UpdateSteering() {
 }
 
 void SetupThrusters() {
-	// todo
+	List<IMyThrust> thrusters = new List<IMyThrust>();
+	GridTerminalSystem.GetBlocksOfType<IMyThrust>(thrusters, t => t.CubeGrid == Me.CubeGrid);
+
+	if (thrusters.Count <= 0) {
+		_Thrusters = new List<IMyThrust>();
+		return;
+	}
+
+	_MainController.ControlThrusters = true;
+	_Thrusters = new List<IMyThrust>();
+
+	bool hasError = false;
+	float orientationCheck = 0f;
+	foreach (IMyThrust t in thrusters) {
+		orientationCheck = (float)Vector3D.Dot(
+			Vector3D.Normalize(_MainController.WorldMatrix.Up),
+			Vector3D.Normalize(t.WorldMatrix.Forward)
+		) - 1;
+
+		if (Math.Abs(orientationCheck) > 0.001) {
+			hasError = true;
+			break;
+		}
+
+		t.Enabled = true;
+		_Thrusters.Add((IMyThrust)t);
+	}
+
+	if (hasError) {
+		_SetupErrors.Increment("A thruster is in the incorrect orientation.");
+		return;
+	}
 }
 
 void SetupGyroSettings() {
 	string curSec = "GYRO";
 
 	bool doGyroActions = _SetupIni.Get(curSec, "DoGyroActions").ToBoolean();
+	float activationAngle = _SetupIni.Get(curSec, "AutoFlipActivationAngle").ToSingle();
 	float gyroRPM = _SetupIni.Get(curSec, "MaxGyroRPM").ToSingle();
 	float stabGyroPower = _SetupIni.Get(curSec, "StabGyroPower").ToSingle();
-	int stabGyroReenableDelay = (int)(_SetupIni.Get(curSec, "StabGyroReenableDelay").ToSingle() * 1000);
+	int stabGyroReenableDelay = (int)(_SetupIni.Get(curSec, "StabGryoReenableDelay").ToSingle() * 1000);
 
 	_DoGyroActions = doGyroActions;
+	_FlipActivationAngle = activationAngle;
 	_GyroRPM = gyroRPM;
-	_StabGyroPower = stabGyroPower;
+	_StabGyroPower = stabGyroPower / 100f; // Converting from 100 to 100% (100 to 1)
 	_StabGyroReenableDelay = stabGyroReenableDelay;
 }
 
@@ -216,6 +488,11 @@ void HandleEchoStates() {
 		outputMessage.AppendLine($"Min Wheelbase: {_CurrentClass.MinWheelbase} blocks");
 		outputMessage.AppendLine($"Base Max Speed: {_CurrentClass.BaseMaxSpeed}m/s");
 		outputMessage.AppendLine($"Base Power: {_CurrentClass.BasePower}%");
+		outputMessage.AppendLine($"Min/Car/Max Mass: {_CurrentClass.MinWeight/1000}k/{Math.Round(_MainController.CalculateShipMass().TotalMass/1000,2)}k/{_CurrentClass.MaxWeight/1000}k");
+		outputMessage.AppendLine($"# of Thrusters: {_Thrusters.Count}");
+
+		float thrustPer = (_Thrusters.Count <= 0) ? 0f : (float)Math.Round((_MainController.CalculateShipMass().TotalMass * 9.81 * _CurrentClass.DownforceFactor)/1000/_Thrusters.Count, 2);
+		outputMessage.AppendLine($"Thrust per Thruster: {thrustPer}kN");
 	}
 
 	Echo(outputMessage.ToString());
@@ -554,7 +831,7 @@ int[] DetermineAxisIndices(float axisCoordinate, float[] axisCoordinates) {
     return new int[] {0, 0};
 }
 
-float GoToValue(float originalValue, float desiredValue, float delta)
+public static float GoToValue(float originalValue, float desiredValue, float delta)
 {
     if (originalValue > desiredValue)
     {
@@ -567,7 +844,40 @@ float GoToValue(float originalValue, float desiredValue, float delta)
     return desiredValue;
 }
 
-private struct ErrorMessage {
+private void SetRelativeGyroOverrideValues(IMyShipController mainController, List<IMyGyro> gyros, float pitch, float yaw, float roll, float gyroPower = 1f)
+{
+    // Simply more efficient to check this first, especially since this is a common case
+    if (pitch + yaw + roll == 0f)
+    {
+        for (int i = 0; i < gyros.Count; i++)
+        {
+            gyros[i].GyroOverride = true;
+            gyros[i].Enabled = true;
+            gyros[i].GyroPower = gyroPower;
+            gyros[i].Pitch = 0f;
+            gyros[i].Yaw = 0f;
+            gyros[i].Roll = 0f;
+        }
+        return;
+    }
+
+    Vector3D rotationVec = new Vector3D(-pitch, yaw, roll);
+    Vector3D relativeRotationVec = VRageMath.Vector3D.TransformNormal(rotationVec, mainController.WorldMatrix);
+
+    for (int i = 0; i < gyros.Count; i++)
+    {
+        Vector3D transformedRotationVec = VRageMath.Vector3D.TransformNormal(relativeRotationVec, Matrix.Transpose(gyros[i].WorldMatrix));
+
+        gyros[i].GyroOverride = true;
+        gyros[i].Enabled = true;
+        gyros[i].GyroPower = gyroPower;
+        gyros[i].Pitch = (float)transformedRotationVec.X;
+        gyros[i].Yaw = (float)transformedRotationVec.Y;
+        gyros[i].Roll = (float)transformedRotationVec.Z;
+    }
+}
+
+struct ErrorMessage {
 	public int ErrorCount {get;set;}
 	public string Message {get;set;}
 	
@@ -582,7 +892,7 @@ private struct ErrorMessage {
 	}
 }
 
-private class Suspensions {
+class Suspensions {
 	public IMyMotorSuspension FL {get;set;}
 	public IMyMotorSuspension FR {get;set;}
 	public IMyMotorSuspension RL {get;set;}
@@ -598,7 +908,7 @@ private class Suspensions {
 	}
 }
 
-private struct TrackedRacer {
+struct TrackedRacer {
 	public string GridName {get;set;}
 	public string DriverName {get;set;}
 	public int DriverNumber {get;set;}
@@ -622,7 +932,7 @@ private struct TrackedRacer {
 	}
 }
 
-private class CarClass {
+class CarClass {
 	public string ClassTagName {get;set;}
 
 	public float BaseMaxSpeed {get;set;}
@@ -747,12 +1057,11 @@ class Tire {
 	public float CurrentWetnessFactor {get;set;}
 	private float WetnessEffectFactor {get;set;}
 
-	public Tire(TireClass currentTire) {
+	public Tire(TireClass currentTire, float wearPercentage = 1f, float tireWetness = 0f) {
 		CurrentTire = currentTire;
 
-		// New tires are always fresh
-		WearPercentage = 1f;
-		TireWetness = 0f;
+		WearPercentage = wearPercentage;
+		TireWetness = tireWetness;
 
 		WearFactor = 1f / ((float)CurrentTire.Lifetime / 1000f); // 1 / (ms / 1000) = 1/s
 		WetnessEffectFactor = 100f / ((float)CurrentTire.WetnessTime / 1000f);
@@ -770,7 +1079,7 @@ class Tire {
 
 		float wetnessRate = WetnessEffectFactor * speedFactor * delta;
 		TireWetness = GoToValue(TireWetness, trackWetness, wetnessRate);
-		float wetnessFactor = ((CurrentTire.WetnessEffect - 1)/(CurrentTire-MaxWetness - 100))*(TireWetness - CurrentTire.MaxWetness) + 1;
+		float wetnessFactor = ((CurrentTire.WetnessEffect - 1)/(CurrentTire.MaxWetness - 100))*(TireWetness - CurrentTire.MaxWetness) + 1;
 		CurrentWetnessFactor = (TireWetness <= CurrentTire.MaxWetness) ? 1f : wetnessFactor;
 
 		// (min - max)*(x - 1)^4 + max
@@ -783,7 +1092,7 @@ class Tire {
 	}
 }
 
-private struct TireClass {
+struct TireClass {
 	public string TireName {get;set;}
 	public Color TireColor {get;set;}
 	public float StartFriction {get;set;}
@@ -803,4 +1112,74 @@ private struct TireClass {
 		WetnessEffect = wetnessEffect;
 		WetnessTime = wetnessTime;
 	}
+}
+
+class ERS {
+	public float ERSPercentage {get;set;}
+	public bool IsERSActive {get;set;}
+
+	private float DrainFactor {get;set;}
+	private float FillFactor {get;set;}
+	private float PitFillFactor {get;set;}
+
+	public ERS(CarClass currentClass, float ersPercentage = 1f) {
+		ERSPercentage = ersPercentage;
+
+		IsERSActive = false;
+
+		DrainFactor = 1f / ((float)currentClass.ERSLifetime/1000f);
+		FillFactor = 1f / ((float)currentClass.ERSRechargeTime/1000f);
+		PitFillFactor = 1f / ((float)currentClass.ERSPitRechargeTime/1000f);
+	}
+
+	public void Drain(float delta) {
+		ERSPercentage = GoToValue(ERSPercentage, 0f, DrainFactor * delta);
+	}
+
+	public void Fill(float delta, bool isPitting = false) {
+		float fillRate = (isPitting) ? PitFillFactor : FillFactor;
+		fillRate *= delta;
+
+		ERSPercentage = GoToValue(ERSPercentage, 1f, fillRate);
+	}
+}
+
+class Fuel {
+	public float FuelPercentage {get;set;}
+
+	private float DrainFactor {get;set;}
+	private float FillFactor {get;set;}
+
+	public Fuel(CarClass currentClass, float fuelPercentage = 1f) {
+		FuelPercentage = fuelPercentage;
+
+		DrainFactor = 1f / ((float)currentClass.FuelLifetime/1000f);
+		FillFactor = 1f / ((float)currentClass.RefuelTime/1000f);
+	}
+
+	public void Drain(float carSpeed, float delta, bool throttle, CarClass currentClass) {
+		if (!throttle) { return; }
+
+		float speedFactor = (float)MathHelper.Clamp(carSpeed, 0, currentClass.BaseMaxSpeed) / currentClass.BaseMaxSpeed;
+		float drainRate = DrainFactor * speedFactor * delta;
+
+		FuelPercentage = GoToValue(FuelPercentage, 0f, drainRate);
+	}
+
+	public void Fill(float delta, float fuelGoal = 1f) {
+		float fillRate = FillFactor * delta;
+
+		FuelPercentage = GoToValue(FuelPercentage, fuelGoal, fillRate);
+	}
+
+	public float GetIncrease(float max) {
+		float y1 = max;
+		float y2 = 0f;
+
+		return ((y2 - y1) / (1 - 0))*(FuelPercentage - 0f) + y1;
+	}
+}
+
+struct RaceData {
+
 }
