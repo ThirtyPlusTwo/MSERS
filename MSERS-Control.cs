@@ -1,4 +1,4 @@
-string _ScriptVersion = "0.0.5";
+string _ScriptVersion = "0.0.6";
 
 int _BroadcastCooldownTime = 1000; // Time in ms (int is more efficient than float, double, long)
 int _TimingLCDsRefreshCooldownTime = 15000; // Time in ms
@@ -32,6 +32,9 @@ List<IMyTextPanel> _RacePositionLCDs = new List<IMyTextPanel>();
 List<IMyTextPanel> _RaceLapsLCDs = new List<IMyTextPanel>();
 List<IMyTextPanel> _FastestPositionLCDs = new List<IMyTextPanel>();
 List<IMyTextPanel> _WeatherDetailsLCDs = new List<IMyTextPanel>();
+
+string _positionsMessage = "";
+string _fastestLapsMessage = "";
 
 string _IndividualTimingLCDName = "";
 List<IMyTextPanel> _TimingLCDs = new List<IMyTextPanel>();
@@ -228,13 +231,11 @@ void UpdateLapsLists() {
 	_RacePositionsList = _LapsLogList
 		.OrderByDescending(r => r.Laps.Count)
 		.ThenBy(r => r.TotalCompletedRaceTime)
-		.ThenBy(r => r.ClassTag)
 		.ToList();
 	
 	_FastestLapsPositionsList = _LapsLogList
 		.Where(r => r.BestLap != null)
 		.OrderBy(r => r.BestLap.LapTime)
-		.ThenBy(r => r.ClassTag)
 		.ToList();
 }
 
@@ -276,6 +277,8 @@ void UpdateFastestLapsLCDs() {
 		IMyTextPanel currentLCD = (IMyTextPanel)_FastestPositionLCDs[j];
 		currentLCD.WriteText(outputMessage.ToString());
 	}
+
+	_fastestLapsMessage = outputMessage.ToString();
 }
 
 void UpdatePositionLCDs() {
@@ -300,6 +303,8 @@ void UpdatePositionLCDs() {
 		IMyTextPanel currentLCD = (IMyTextPanel)_RacePositionLCDs[j];
 		currentLCD.WriteText(outputMessage.ToString());
 	}
+
+	_positionsMessage = outputMessage.ToString();
 }
 
 void UpdateLapsLCDs() {
@@ -562,9 +567,11 @@ void UpdatePitExitSensor() {
 void UpdateCommunication() {
 	double fastestLap = _FastestLapsPositionsList.FirstOrDefault()?.BestLap?.LapTime.TotalSeconds ?? 0;
 	double fastestSectorTime = 0;
+	double[] fastestSectorTimes = new double[_Checkpoints.Keys.Count];
 	StringBuilder fastestLapSectorData = new StringBuilder("\"");
 	for (int j = 1; j <= _Checkpoints.Keys.Count; j++) {
 		fastestSectorTime = _FastestLapsPositionsList.FirstOrDefault()?.BestLap?.GetSector(j).TotalSeconds ?? 0;
+		fastestSectorTimes[j - 1] = fastestSectorTime;
 		fastestLapSectorData.Append($"{fastestSectorTime:00.000},");
 	}
 	fastestLapSectorData.Append("\"");
@@ -575,6 +582,8 @@ void UpdateCommunication() {
 	foreach (string key in _TrackedRacers.Keys) {
 		TrackedRacer currentRacer = _TrackedRacers[key];
 
+		int position = _RacePositionsList.FindIndex(r => r == currentRacer) + 1;
+		position = (position <= 0) ? -1 : position;
 		int lapCount = currentRacer.Laps?.Count ?? 0;
 		double currentLap = currentRacer.CurrentLap?.LapTime.TotalSeconds ?? 0;
 		double pbLap = currentRacer.BestLap?.LapTime.TotalSeconds ?? 0;
@@ -583,8 +592,14 @@ void UpdateCommunication() {
 		StringBuilder currentSectorData = new StringBuilder("\"");
 		double currentSectorTime = 0;
 
+		StringBuilder currentSectorStatusData = new StringBuilder("\"");
+		string currentSectorStatus = "";
+
 		StringBuilder prevSectorData = new StringBuilder("\"");
 		double prevSectorTime = 0;
+
+		StringBuilder prevSectorStatusData = new StringBuilder("\"");
+		string prevSectorStatus = "";
 
 		StringBuilder pbSectorData = new StringBuilder("\"");
 		double pbSectorTime = 0;
@@ -598,14 +613,24 @@ void UpdateCommunication() {
 
 			pbSectorTime = currentRacer.BestLap?.GetSector(i).TotalSeconds ?? 0;
 			pbSectorData.Append($"{pbSectorTime:00.000},");
+
+			currentSectorStatus = currentRacer.CurrentLap?.GetSectorStatus(i, pbSectorTime, fastestSectorTimes[i - 1]) ?? "?";
+			currentSectorStatusData.Append($"{currentSectorStatus},");
+
+			prevSectorStatus = currentRacer.PreviousLap?.GetSectorStatus(i, pbSectorTime, fastestSectorTimes[i - 1]) ?? "?";
+			prevSectorStatusData.Append($"{prevSectorStatus},");
 		}
 		prevSectorData.Append("\"");
 		currentSectorData.Append("\"");
 		pbSectorData.Append("\"");
+		currentSectorStatusData.Append("\"");
+		prevSectorStatusData.Append("\"");
 
 		prevSectorData.Remove(prevSectorData.Length - 2, 1);
 		currentSectorData.Remove(currentSectorData.Length - 2, 1);
 		pbSectorData.Remove(pbSectorData.Length - 2, 1);
+		currentSectorStatusData.Remove(currentSectorStatusData.Length - 2, 1);
+		prevSectorStatusData.Remove(prevSectorStatusData.Length - 2, 1);
 
 		StringBuilder raceData = new StringBuilder("");
 
@@ -613,18 +638,25 @@ void UpdateCommunication() {
 		raceData.AppendLine($"Lap={lapCount}");
 		raceData.AppendLine($"MaxLaps={_CurrentTrackMode.MaxLaps}");
 		raceData.AppendLine($"TimeRemaining={timeRemaining}");
+		raceData.AppendLine($"Position={position}");
 		raceData.AppendLine($"CurrentLapTime={currentLap:00.000}");
 		raceData.AppendLine($"CurrentSectorTimes={currentSectorData.ToString()}");
+		raceData.AppendLine($"CurrentSectorStatus={currentSectorStatusData.ToString()}");
+		raceData.AppendLine($"PreviousLapTime={prevLap:00.000}");
 		raceData.AppendLine($"PreviousLapSectorTimes={prevSectorData.ToString()}");
+		raceData.AppendLine($"PreviousLapSectorStatus={prevSectorStatusData.ToString()}");
 		raceData.AppendLine($"PBLapTime={pbLap:00.000}");
 		raceData.AppendLine($"PBLapSectorTimes={pbSectorData}");
-		raceData.AppendLine($"PreviousLapTime={prevLap:00.000}");
 		raceData.AppendLine($"OverallFastestLap={fastestLap:00.000}");
 		raceData.AppendLine($"OverallFastestLapSectorTimes={fastestLapSectorData.ToString()}");
 		raceData.AppendLine($"WeatherState=\"{_CurrentTrackMode.CurrentWeather}\"");
 		raceData.AppendLine($"WeatherChances=\"{_drierChance},{_wetterChance}\"");
 		raceData.AppendLine($"WeatherStateWetness={_WeatherStateWetness[_CurrentTrackMode.CurrentWeather]}");
 		raceData.AppendLine($"WeatherCooldownTime={(_weatherCycleCooldown/1000.0):00.000}");
+		raceData.AppendLine("[FASTEST-LAPS]");
+		raceData.AppendLine(_fastestLapsMessage);
+		raceData.AppendLine("[POSITIONS]");
+		raceData.AppendLine(_positionsMessage);
 
 		IGC.SendUnicastMessage(currentRacer.IgcAddress, "RACE-DATA", raceData.ToString());
 	}
@@ -1068,6 +1100,24 @@ private class Lap {
 
 	public bool IsSectorFinished(int sectorNumber) {
 		return GetSector(sectorNumber).TotalSeconds > 0;
+	}
+
+	public string GetSectorStatus(int sectorNumber, double pbSectorTime, double fastestSectorTime) {
+		if (!IsSectorFinished(sectorNumber)) {
+			return "?";
+		}
+
+		double currentSector = GetSector(sectorNumber).TotalSeconds;
+
+		if (currentSector <= fastestSectorTime) {
+			return "*";
+		}
+
+		if (currentSector <= pbSectorTime) {
+			return "+";
+		}
+
+		return "-";
 	}
 }
 
