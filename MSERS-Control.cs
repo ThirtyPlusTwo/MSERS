@@ -1,4 +1,4 @@
-string _ScriptVersion = "0.1.0";
+string _ScriptVersion = "0.1.1";
 
 int _BroadcastCooldownTime = 1000; // Time in ms (int is more efficient than float, double, long)
 int _TimingLCDsRefreshCooldownTime = 15000; // Time in ms
@@ -604,8 +604,15 @@ void UpdateCommunication() {
 
 	double timeRemaining = MathHelper.Clamp(_CurrentTrackMode.MaxTime - _CurrentTrackMode.ElapsedTime, 0, _CurrentTrackMode.MaxTime);
 
+	TrackedRacer currentRacer = null;
+	StringBuilder currentSectorData = new StringBuilder();
+	StringBuilder currentSectorStatusData = new StringBuilder();
+	StringBuilder prevSectorData = new StringBuilder();
+	StringBuilder prevSectorStatusData = new StringBuilder();
+	StringBuilder pbSectorData = new StringBuilder();
+
 	foreach (string key in _TrackedRacers.Keys) {
-		TrackedRacer currentRacer = _TrackedRacers[key];
+		currentRacer = _TrackedRacers[key];
 
 		int position = _RacePositionsList.FindIndex(r => r == currentRacer) + 1;
 		position = (position <= 0) ? -1 : position;
@@ -617,19 +624,19 @@ void UpdateCommunication() {
 		double pbLap = currentRacer.BestLap?.LapTime.TotalSeconds ?? 0;
 		double prevLap = currentRacer.PreviousLap?.LapTime.TotalSeconds ?? 0;
 		
-		StringBuilder currentSectorData = new StringBuilder("\"");
+		currentSectorData = new StringBuilder("\"");
 		double currentSectorTime = 0;
 
-		StringBuilder currentSectorStatusData = new StringBuilder("\"");
+		currentSectorStatusData = new StringBuilder("\"");
 		string currentSectorStatus = "";
 
-		StringBuilder prevSectorData = new StringBuilder("\"");
+		prevSectorData = new StringBuilder("\"");
 		double prevSectorTime = 0;
 
-		StringBuilder prevSectorStatusData = new StringBuilder("\"");
+		prevSectorStatusData = new StringBuilder("\"");
 		string prevSectorStatus = "";
 
-		StringBuilder pbSectorData = new StringBuilder("\"");
+		pbSectorData = new StringBuilder("\"");
 		double pbSectorTime = 0;
 
 		for (int i = 1; i <= _Checkpoints.Keys.Count; i++) {
