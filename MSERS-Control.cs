@@ -1,4 +1,4 @@
-string _ScriptVersion = "0.0.6";
+string _ScriptVersion = "0.1.0";
 
 int _BroadcastCooldownTime = 1000; // Time in ms (int is more efficient than float, double, long)
 int _TimingLCDsRefreshCooldownTime = 15000; // Time in ms
@@ -27,6 +27,10 @@ List<TrackedRacer> _LapsLogList = new List<TrackedRacer>();
 List<TrackedRacer> _RacePositionsList = new List<TrackedRacer>();
 List<TrackedRacer> _FastestLapsPositionsList = new List<TrackedRacer>();
 List<TrackedRacer> _displayList = new List<TrackedRacer>();
+
+double[] _racersTimesDeltas;
+int[] _racersLapsDeltas;
+double[] _racersGaps;
 
 List<IMyTextPanel> _RacePositionLCDs = new List<IMyTextPanel>();
 List<IMyTextPanel> _RaceLapsLCDs = new List<IMyTextPanel>();
@@ -285,18 +289,39 @@ void UpdatePositionLCDs() {
 	if (_RacePositionLCDs.Count <= 0) { return; }
 
 	_displayList = _RacePositionsList;
+
+	_racersTimesDeltas = new double[_RacePositionsList.Count];
+	_racersLapsDeltas = new int[_RacePositionsList.Count];
+	_racersGaps = new double[_RacePositionsList.Count];
+
+	double leaderTime = _RacePositionsList.FirstOrDefault()?.TotalCompletedRaceTime.TotalSeconds ?? 0;
+	int leaderLaps = _RacePositionsList.FirstOrDefault()?.Laps?.Count ?? -1;
+	double previousRacerTime = leaderTime;
+	int previousRacerLaps = leaderLaps;
 	
 	StringBuilder outputMessage = new StringBuilder("- Race Positions -\n\n");
 	TrackedRacer currentRacer;
+
+	string deltasString = "";
 	for (int i = 0; i < _displayList.Count; i++) {
 		currentRacer = _displayList[i];
 
 		TimeSpan completedRaceTime = currentRacer.TotalCompletedRaceTime;
 
+		_racersTimesDeltas[i] = completedRaceTime.TotalSeconds - leaderTime;
+		_racersLapsDeltas[i] = leaderLaps - currentRacer.Laps.Count;
+		_racersGaps[i] = (previousRacerLaps - currentRacer.Laps.Count == 0) ? completedRaceTime.TotalSeconds - previousRacerTime : -1;
+
+		deltasString = (_racersTimesDeltas[i] <= 0 && _racersLapsDeltas[i] <= 0) ? "" : $"+L{_racersLapsDeltas[i]:00} +{_racersTimesDeltas[i]:00.000}";
+
 		string racerName = TruncateString(currentRacer.CleanName.Trim(), 24).Trim();
 		string completedFormatted = $"{completedRaceTime.Minutes:00}:{completedRaceTime.Seconds:00}.{completedRaceTime.Milliseconds:000}";
 		string line = BuildLine($"P{(i + 1):00}> {racerName}", $"L{currentRacer.Laps.Count:00} ({completedFormatted})");
 		outputMessage.AppendLine(line);
+		outputMessage.AppendLine(BuildLine("", $"{deltasString}   ", 999, ' ', " "));
+
+		previousRacerTime = completedRaceTime.TotalSeconds;
+		previousRacerLaps = currentRacer.Laps.Count;
 	}
 
 	for (int j = 0; j < _RacePositionLCDs.Count; j++) {
@@ -584,6 +609,9 @@ void UpdateCommunication() {
 
 		int position = _RacePositionsList.FindIndex(r => r == currentRacer) + 1;
 		position = (position <= 0) ? -1 : position;
+
+		bool overtakeAvailable = (_CurrentTrackMode.OvertakeModeEnabled) ? _racersGaps[position - 1] <= _CurrentTrackMode.OvertakeModeDelta && _racersGaps[position - 1] > 0 : false;
+
 		int lapCount = currentRacer.Laps?.Count ?? 0;
 		double currentLap = currentRacer.CurrentLap?.LapTime.TotalSeconds ?? 0;
 		double pbLap = currentRacer.BestLap?.LapTime.TotalSeconds ?? 0;
@@ -638,6 +666,7 @@ void UpdateCommunication() {
 		raceData.AppendLine($"Lap={lapCount}");
 		raceData.AppendLine($"MaxLaps={_CurrentTrackMode.MaxLaps}");
 		raceData.AppendLine($"TimeRemaining={timeRemaining}");
+		raceData.AppendLine($"OvertakeAvailable={overtakeAvailable}");
 		raceData.AppendLine($"Position={position}");
 		raceData.AppendLine($"CurrentLapTime={currentLap:00.000}");
 		raceData.AppendLine($"CurrentSectorTimes={currentSectorData.ToString()}");
@@ -904,8 +933,11 @@ void SetupTrackModes() {
 		string weatherChancesString = _SetupIni.Get(curSec, "WeatherChances").ToString();
 		int[] weatherChances = GetIntListFromString(weatherChancesString);
 
+		bool overtakeModeEnabled = _SetupIni.Get(curSec, "OvertakeModeEnabled").ToBoolean();
+		double overtakeModeDelta = _SetupIni.Get(curSec, "OvertakeModeDelta").ToDouble();
+
 		// Key is set ToUpper to make case invariance easier
-		_TrackModes.Add(trackModeName.ToUpper(), new TrackMode(trackModeName, doRaceLights, maxLaps, maxTime, weatherEnabled, weatherInitial, weatherChanceType, weatherChances));
+		_TrackModes.Add(trackModeName.ToUpper(), new TrackMode(trackModeName, doRaceLights, maxLaps, maxTime, weatherEnabled, weatherInitial, weatherChanceType, weatherChances, overtakeModeEnabled, overtakeModeDelta));
 	}
 
 	_CurrentTrackMode = _TrackModes.Values.FirstOrDefault();
@@ -1225,13 +1257,16 @@ private struct TrackMode {
 	public int WeatherChanceType {get;set;}
 	public int[] WeatherChanceValues {get;set;}
 
+	public bool OvertakeModeEnabled {get;set;}
+	public double OvertakeModeDelta {get;set;}
+
 	public bool LightsFinished {get;set;}
 	public double LightsElapsedTime {get;set;}
 	public bool ModeFinished {get;set;}
 	public int ElapsedLaps {get;set;}
 	public double ElapsedTime {get;set;}
 
-	public TrackMode(string name, bool doRaceLights, int maxLaps, double maxTime, bool weatherEnabled, WeatherLevel currentWeather, int weatherChanceType, int[] weatherChances) {
+	public TrackMode(string name, bool doRaceLights, int maxLaps, double maxTime, bool weatherEnabled, WeatherLevel currentWeather, int weatherChanceType, int[] weatherChances, bool overtakeModeEnabled, double overtakeModeDelta) {
 		Name = name;
 		DoRaceLights = doRaceLights;
 		MaxLaps = maxLaps;
@@ -1241,6 +1276,10 @@ private struct TrackMode {
 		CurrentWeather = InitialWeather;
 		WeatherChanceType = weatherChanceType;
 		WeatherChanceValues = weatherChances;
+
+		OvertakeModeEnabled = overtakeModeEnabled;
+		OvertakeModeDelta = overtakeModeDelta;
+
 		ModeStarted = !DoRaceLights;
 
 		LightsFinished = false;
@@ -1317,10 +1356,10 @@ bool HandleErrors(ErrorMessage errorMessage) {
 	return returnBool;
 }
 
-string BuildLine(string key, string value, int maxIdent = 999) {
+string BuildLine(string key, string value, int maxIdent = 999, char pad = '.', string middle = ": ") {
 	int ident = MathHelper.Clamp(DISPLAY_WIDTH - value.Length - 2, 0, maxIdent);
 
-	return key.PadRight(ident, '.') + ": " + value;
+	return key.PadRight(ident, pad) + middle + value;
 }
 
 string TruncateString(string input, int length)
