@@ -1,4 +1,4 @@
-string _ScriptVersion = "0.1.1";
+string _ScriptVersion = "0.1.2";
 
 int _BroadcastCooldownTime = 1000; // Time in ms (int is more efficient than float, double, long)
 int _TimingLCDsRefreshCooldownTime = 15000; // Time in ms
@@ -590,6 +590,8 @@ void UpdatePitExitSensor() {
 }
 
 void UpdateCommunication() {
+	int totalNumberOfPositions = _RacePositionsList.Count;
+	
 	double fastestLap = _FastestLapsPositionsList.FirstOrDefault()?.BestLap?.LapTime.TotalSeconds ?? 0;
 	double fastestSectorTime = 0;
 	double[] fastestSectorTimes = new double[_Checkpoints.Keys.Count];
@@ -675,6 +677,7 @@ void UpdateCommunication() {
 		raceData.AppendLine($"TimeRemaining={timeRemaining}");
 		raceData.AppendLine($"OvertakeAvailable={overtakeAvailable}");
 		raceData.AppendLine($"Position={position}");
+		raceData.AppendLine($"TotalPositions={totalNumberOfPositions}");
 		raceData.AppendLine($"CurrentLapTime={currentLap:00.000}");
 		raceData.AppendLine($"CurrentSectorTimes={currentSectorData.ToString()}");
 		raceData.AppendLine($"CurrentSectorStatus={currentSectorStatusData.ToString()}");
